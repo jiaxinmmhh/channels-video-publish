@@ -1,9 +1,9 @@
 ---
 name: channels-video-publish
 slug: channels-video-publish
-displayName: 视频号自动发布
-version: 1.2.2
-description: 内容做好之后的视频号自动发布。成品视频 + 文案就绪后，一条命令完成上传、填短标题/描述、归入合集、声明原创、设定时发表；支持按天批量排期，一次配好让系列内容自动逐日发出。也能对账「哪些发了哪些没发」、给已排期内容改时间。当用户说「发视频号」「视频号发布」「上传视频号」「视频号定时发表」「视频号排期」「查一下哪些没发」「改一下发布时间」时使用。
+displayName: 视频号发布助手
+version: 1.3.0
+description: 内容做好之后的视频号发布助手。成品视频 + 文案就绪后，默认上传、填短标题/描述、归入合集、声明原创并保存草稿；发表和定时发表必须显式开关。支持按天批量排期、对账和改期。当用户说「发视频号」「视频号发布」「上传视频号」「视频号定时发表」「视频号排期」「查一下哪些没发」「改一下发布时间」时使用。
 agent_created: true
 ---
 
@@ -15,7 +15,12 @@ agent_created: true
 
 你已经有成品 mp4 和写好的文案，接下来要在网页后台里做一堆重复动作：传文件、填短标题、写描述、选合集、勾原创、点日历设定时。这些动作每条视频都要重来一遍，跟内容质量毫无关系，但必须人肉完成。
 
-本 skill 把这整段收敛成一条命令。
+本 skill 把这整段收敛成一条命令，**默认只保存草稿，绝不自动发表**。
+
+## Agent 操作边界
+
+除非用户明确要求「立即发表」或「定时发表/排期」，**永远不要添加 `--publish` 或 `--schedule`**。
+用户只说上传、准备、保存、试跑、检查或未明确发表意图时，使用默认草稿模式；可先用 `--offline` 校验计划。
 
 | 它负责 | 它不负责 |
 |---|---|
@@ -70,20 +75,22 @@ agent_created: true
 - 成品视频（mp4）、**短标题 ≤16 字**、描述、合集名（默认「怎么活得更好」）
 - 目标日期：**必须 ≤ 今天+14 天**（视频号硬限制，脚本会自动校验并中止）
 
-### Step 2 — 先用 dry-run 跑一遍
+### Step 2 — 先离线校验或 dry-run
 
 ```bash
-node scripts/cdp-publish.js --file /path/a.mp4 --title "标题" \
-  --desc "描述" --album "怎么活得更好" --duration 516 --day 15 --hour 07 --dry-run
+node scripts/cdp-publish.js --offline --file /path/a.mp4 --title "标题"
+node scripts/cdp-publish.js --file /path/a.mp4 --title "标题" --dry-run
 ```
 
-dry-run 会做完上传 + 填字段 + 保存草稿，**不点发表**。确认草稿箱里内容无误再正式跑。
+`--offline` 不连接 Chrome，只校验本地参数、文件和定时窗口；`--dry-run` 会上传并填字段，
+但**不保存草稿、不点发表**。
 
-### Step 3 — 正式发布
+### Step 3 — 保存草稿或显式发表
 
-- 定时：去掉 `--dry-run`，带 `--day/--hour`（可加 `--month`）
-- 即时发表：加 `--immediate`
-- 批量：维护 episodes.json，用 `--episodes <文件> --ep <编号>`
+- 默认：不带发表开关，保存草稿并核对后退出
+- 定时发表：`--schedule --day/--hour`（可加 `--month`）
+- 即时发表：`--publish`；旧 `--immediate` 不可单独使用
+- 批量排期：维护 episodes.json，用 `--episodes <文件> --ep <编号> --schedule ...`
 
 ### Step 4 — 核对
 
@@ -96,7 +103,7 @@ dry-run 会做完上传 + 填字段 + 保存草稿，**不点发表**。确认�
 
 ```bash
 # episodes.json 里放好每一期的 file / title / desc / day
-node scripts/cdp-publish.js --episodes episodes.json --ep 24 --day 15 --hour 07
+node scripts/cdp-publish.js --episodes episodes.json --ep 24 --schedule --day 15 --hour 07
 ```
 
 完成后视频号里会排成一列「将于 X 月 X 日 07:00 发表」，你不用再管它。
@@ -107,25 +114,26 @@ node scripts/cdp-publish.js --episodes episodes.json --ep 24 --day 15 --hour 07
 - **对账**：`node scripts/list-all.js` — 一次拉全量列表（标题/时间/原创状态），
   和本地文件一比就知道哪些没发、哪条漏了原创
 - **改期**：`node scripts/reschedule.js <ep> <月> <日> <时> [分]` —
-  已排上定时但还没发的内容改时间，走「修改并重新发表」链路，不用删稿重传
+  默认只改时间并保存草稿/停在待发表；只有补 `--publish` 才走「修改并重新发表」
 
 ## CLI
 
 ```
 node scripts/cdp-publish.js --file <mp4> --title <短标题> [--desc <描述>]
-       [--album <合集>] [--duration <秒>] [--day <日> --hour <时> [--minute <分>]]
-       [--immediate] [--dry-run]
-node scripts/cdp-publish.js --episodes episodes.json --ep 24 --day 15 --hour 07
+       [--album <合集>] [--duration <秒>] [--dry-run] [--offline]
+       [--publish | --schedule --day <日> --hour <时> [--month <月>] [--minute <分>]]
+node scripts/cdp-publish.js --episodes episodes.json --ep 24 --schedule --day 15 --hour 07
 node scripts/check-original.js [--all]
 node scripts/list-all.js
-node scripts/reschedule.js <ep> <月> <日> <时> [分]
+node scripts/reschedule.js <ep> <月> <日> <时> [分] [--publish] [--offline]
 ```
 
-退出码：`0` 成功｜`1` 失败｜`3` 登录态失效需重扫｜`4` 定时日期超窗口（**未发布**）
+退出码：`0` 成功（含草稿/dry-run/offline）｜`1` 参数或执行失败（含单独 `--immediate`）｜`2` 需扫码确认且未发表｜`3` 登录态失效需重扫｜`4` 定时日期超窗口（**未发布**）
 
 ## 安全规则（不要跳过）
 
 - 目标日超 14 天窗口 → **中止，不发布**（宁可少发不错发）
+- **默认草稿、发表必须显式开关**：`--publish` 立即发表，`--schedule` 定时发表；`--day`、`--hour` 和旧 `--immediate` 都不能单独触发发表
 - 日期/时间回填校验不符 → 中止
 - **原创声明必须真实点击**，不要只改 DOM 属性
 - 合集选中后**回读 `.post-album-display-wrap` 的文本**确认，不能只信「点击返回成功」
@@ -144,7 +152,7 @@ node scripts/reschedule.js <ep> <月> <日> <时> [分]
 
 ## 已知限制
 
-- ✅ 已跑通：上传、短标题、描述、合集、原创、定时发表、改期
+- ✅ 已覆盖：上传、短标题、描述、合集、原创、保存草稿、显式发表/定时、改期
 - ⚠️ 时间面板的小时点选偶发失效 → 脚本已内置「校验 + 重试 + 面板自动重开」
 - ℹ️ **Chrome 版本差异**：playwright-core 的 `connectOverCDP` 在 Chrome 153 会握手卡死
   （所以主脚本用原生 CDP）；**Chrome 155 / 157 实测可用**，上传→合集→原创→发表全链路正常
@@ -183,6 +191,10 @@ node scripts/reschedule.js <ep> <月> <日> <时> [分]
 - `assets/episodes.example.json` — 批量排期配置模板
 
 ## 更新日志
+
+### v1.3.0（2026-12-02）
+- 默认改为保存草稿并核对；发表与定时发表分别必须显式传 `--publish`、`--schedule`
+- 新增 `--offline` 本地计划校验；改期默认不再点最终发表
 
 ### v1.2.2（2026-11-04）
 - 安全规则补两条：合集选中后回读 `.post-album-display-wrap` 文本；短标题 >16 字会让按钮静默变灰

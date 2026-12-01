@@ -1,4 +1,4 @@
-# channels-video-publish · 视频号自动发布
+# channels-video-publish · 视频号发布助手
 
 **内容做好之后，把它发出去的这一段。**
 
@@ -6,8 +6,8 @@
 写描述、选合集、勾原创、点日历设定时。每条视频都要重来一遍，跟内容质量毫无关系，
 但必须人肉完成。
 
-这个 skill 把整段收敛成一条命令，并且支持**按天批量排期**：一次配好，让系列内容
-自己一天一天往下发。
+这个 skill 把整段收敛成一条命令。**默认只保存草稿，绝不自动发表**；立即发表或按天排期
+必须在命令里明确授权。
 
 支持 WorkBuddy / QClaw / ima / Claude Code / Cursor。
 
@@ -15,18 +15,18 @@
 
 ```bash
 node scripts/cdp-publish.js --file output.mp4 --title "短标题" \
-  --desc "描述" --album "怎么活得更好" --duration 516 --day 15 --hour 07
+  --desc "描述" --album "怎么活得更好" --duration 516
 ```
 
-一条命令完成：上传视频 → 填短标题 → 写描述 → 归入合集 → 声明原创 → 设定时 → 发表。
+默认流程：上传视频 → 填短标题 → 写描述 → 归入合集 → 声明原创 → 保存草稿并核对 → 停止。
 
 批量排期（做系列内容时最省时间的用法）：
 
 ```bash
-node scripts/cdp-publish.js --episodes episodes.json --ep 24 --day 15 --hour 07
+node scripts/cdp-publish.js --episodes episodes.json --ep 24 --schedule --day 15 --hour 07
 ```
 
-排完之后视频号里会挂着一列「将于 X 月 X 日 07:00 发表」，不用再管。
+`--schedule` 才会提交为定时稿；不带它只会保存草稿。
 
 | 负责 | 不负责 |
 |---|---|
@@ -80,43 +80,54 @@ export NO_PROXY='127.0.0.1,localhost'
 ## 用法
 
 ```bash
-# 定时发表（10-15 07:00）
+# 默认：保存草稿并核对，绝不发表
 node scripts/cdp-publish.js --file video.mp4 --title "短标题" \
-  --desc "描述" --album "合集名" --duration 516 --day 15 --hour 07
+  --desc "描述" --album "合集名" --duration 516
 
-# 即时发表（不定时）
-node scripts/cdp-publish.js --file video.mp4 --title "短标题" --immediate
+# 显式立即发表（不定时）
+node scripts/cdp-publish.js --file video.mp4 --title "短标题" --publish
 
-# 演练：上传+填字段+存草稿，但不点发表
+# 显式定时发表（10-15 07:00）
+node scripts/cdp-publish.js --file video.mp4 --title "短标题" \
+  --schedule --day 15 --hour 07
+
+# dry-run：上传+填字段，不保存草稿、不点发表
 node scripts/cdp-publish.js --file video.mp4 --title "短标题" --dry-run
 
-# 批量排期
-node scripts/cdp-publish.js --episodes episodes.json --ep 24 --day 15 --hour 07
+# offline：不连接 Chrome、不需要 ws/playwright，只校验本地输入和计划
+node scripts/cdp-publish.js --offline --file video.mp4 --title "短标题"
+
+# 批量排期（必须明确 --schedule）
+node scripts/cdp-publish.js --episodes episodes.json --ep 24 --schedule --day 15 --hour 07
 
 # 发完之后：对账 / 改期
 node scripts/list-all.js                        # 哪些发了、哪些没发
-node scripts/reschedule.js 24 10 16 07 00       # 把已排期的改到 10-16 07:00
+node scripts/reschedule.js 24 10 16 07 00       # 改期后仅保存草稿/停在待发表，不点最终发表
+node scripts/reschedule.js 24 10 16 07 00 --publish  # 明确允许「修改并重新发表」
+node scripts/reschedule.js 24 10 16 07 00 --offline  # 离线检查，不连接浏览器
 ```
 
 ### 退出码
 
 | 码 | 含义 |
 |---|---|
-| 0 | 成功 |
-| 1 | 失败 |
+| 0 | 成功（包括默认草稿、`--dry-run`、`--offline`） |
+| 1 | 参数、输入或执行失败（含单独使用已废弃的 `--immediate`） |
+| 2 | 发表需要扫码/确认，未发表 |
 | 3 | 登录态失效，需重新扫码 |
 | 4 | 定时日期超出 14 天窗口（**未发布**） |
 
 ## 安全设计
 
 - 视频号定时**最远只能选未来 14 天**。脚本会提前校验，超窗直接中止，绝不误发
+- **默认草稿，发表必须显式开关**：只有 `--publish` 才会立即发表，只有 `--schedule --day ... --hour ...` 才会定时发表；`--day`、`--hour` 或旧 `--immediate` 都不能单独触发发表
 - 日期 / 时间回填会二次校验，不符预期就停
 - 原创声明必须真实点击，不允许只改 DOM 属性
 - 本 skill **不含任何删除动作** —— 删除已发布内容不可逆且会丢播放/赞数据
 
 ## 已知限制
 
-- ✅ 已跑通：上传、短标题、描述、合集、原创、定时发表、改期
+- ✅ 已覆盖：上传、短标题、描述、合集、原创、保存草稿、显式发表/定时、改期
 - ⚠️ 时间面板的小时点选偶发失效 → 脚本已内置「校验 + 重试 + 面板自动重开」
 
 详见 `references/troubleshooting.md`。
