@@ -1,17 +1,45 @@
-const { chromium } = require('playwright-core');
 const fs = require('fs');
+const { parseArgs, resolveMode, validateSchedule, assertMayPublish } = require('./publish-guard');
 
-// 用法: node cdp-resched.js <ep> <月> <日> <时> <分>
-// 已定时未发布的条目改时间：列表 → 修改并重新发表 → 补描述 → 重设定时 → 发表
-const EP = Number(process.argv[2]);
-const TARGET_MONTH = process.argv[3];
-const TARGET_DAY = process.argv[4];
-const TARGET_HOUR = process.argv[5];
-const TARGET_MIN = process.argv[6] || '00';
-if (!EP || !TARGET_MONTH || !TARGET_DAY || !TARGET_HOUR) { console.error('用法: node cdp-resched.js <ep> <月> <日> <时> [分]'); process.exit(1); }
-const conf = JSON.parse(fs.readFileSync(__dirname + '/episodes.json', 'utf8')).find(e => e.ep === EP);
+// 用法: node reschedule.js <ep> <月> <日> <时> [分] [--publish] [--offline]
+// 已定时未发布的条目改时间：列表 → 修改并重新发表 → 补描述 → 重设定时 → （仅 --publish 时）发表
+let A;
+try { A = parseArgs(process.argv.slice(2)); } catch (e) { console.error('参数错误:', e.message); process.exit(1); }
+const [epArg, monthArg, dayArg, hourArg, minuteArg = '00'] = A._;
+const EP = Number(epArg);
+const TARGET_MONTH = monthArg;
+const TARGET_DAY = dayArg;
+const TARGET_HOUR = hourArg == null ? null : String(hourArg).padStart(2, '0');
+const TARGET_MIN = String(minuteArg).padStart(2, '0');
+if (!EP || !TARGET_MONTH || !TARGET_DAY || !TARGET_HOUR) { console.error('用法: node scripts/reschedule.js <ep> <月> <日> <时> [分] [--publish] [--offline]'); process.exit(1); }
+let MODE;
+let scheduleInfo;
+try {
+  if (A.schedule) throw new Error('改期最终提交请使用 --publish，不使用 --schedule');
+  MODE = resolveMode(A);
+  scheduleInfo = validateSchedule({ month: TARGET_MONTH, day: TARGET_DAY, hour: TARGET_HOUR, minute: TARGET_MIN });
+} catch (e) {
+  console.error('参数错误:', e.message);
+  process.exit(/14 天|目标时间已过去/.test(e.message) ? 4 : 1);
+}
+const episodesPath = __dirname + '/episodes.json';
+let episodes;
+try { episodes = JSON.parse(fs.readFileSync(episodesPath, 'utf8')); } catch (e) {
+  console.error('读取 episodes.json 失败（期望路径 ' + episodesPath + '）: ' + e.message);
+  process.exit(1);
+}
+const conf = episodes.find(e => String(e.ep) === String(EP));
 if (!conf) { console.error('找不到 ep' + EP); process.exit(1); }
 const log = (...a) => console.log(`[ep${EP}]`, ...a);
+
+if (A.offline) {
+  log(`离线计划：把排期改为 ${scheduleInfo.month}-${scheduleInfo.day} ${TARGET_HOUR}:${TARGET_MIN}`);
+  log(MODE === 'publish' ? '显式 --publish：在线执行时会在回读校验后重新发表。' : '默认草稿模式：在线执行时不会点最终发表；将保存草稿或停在待发表状态。');
+  process.exit(0);
+}
+
+// --offline 在这里已退出；在线模式才需要 playwright-core。
+const { chromium } = require('playwright-core');
 
 const visDlg = (frame) => frame.evaluate(() => {
   const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 100 && r.height > 40; };
@@ -356,13 +384,27 @@ async function clickAt(page, frame, pos, wantSel) {
   log('原创:', origOk ? '✅' : '❌');
   if (!origOk) { log('❌ 原创未勾上，中止'); process.exit(1); }
 
-  // 5) 发表 + 弹窗驱动（全程不 goto）
+  // 5) 默认到此为止：尽量保存草稿，但绝不点「发表」。
+  if (MODE === 'draft') {
+    const saveRes = await frame.evaluate(() => {
+      const b = Array.from(document.querySelectorAll('button')).find(x => x.textContent.trim() === '保存草稿');
+      if (!b || (b.className || '').includes('disabled')) return 'not-available';
+      b.click();
+      return 'clicked';
+    });
+    log(saveRes === 'clicked' ? '已保存草稿；未点最终发表。' : '未找到可用「保存草稿」，已停在待发表页面；未点最终发表。');
+    await page.close().catch(() => {});
+    process.exit(0);
+  }
+
+  // 6) 发表 + 弹窗驱动（全程不 goto，且每条最终发表路径先过 publish-guard）
   await frame.evaluate(() => {
     const b = Array.from(document.querySelectorAll('button'))
       .filter(x => x.textContent.trim() === '发表' && x.getBoundingClientRect().width > 0).pop();
     b.scrollIntoView({ block: 'center' });
   });
   await page.waitForTimeout(500);
+  assertMayPublish(MODE);
   const clickRes = await frame.evaluate(() => {
     const b = Array.from(document.querySelectorAll('button'))
       .filter(x => x.textContent.trim() === '发表' && x.getBoundingClientRect().width > 0).pop();
@@ -382,6 +424,7 @@ async function clickAt(page, frame, pos, wantSel) {
       if (origHandled && extraClicks < 2) {
         extraClicks++;
         log('  → 补点发表 #' + extraClicks);
+        assertMayPublish(MODE);
         await frame.evaluate(() => {
           const b = Array.from(document.querySelectorAll('button'))
             .filter(x => x.textContent.trim() === '发表' && x.getBoundingClientRect().width > 0 && !(x.className || '').includes('disabled')).pop();
@@ -399,6 +442,7 @@ async function clickAt(page, frame, pos, wantSel) {
       log('  →', await dlgBtnReal(page, frame, '声明原创'));
       origHandled = true;
     } else if (dlg.includes('广告分成')) {
+      assertMayPublish(MODE);
       let r = await dlgBtn(frame, '直接发表');
       if (!r.startsWith('clicked')) r = await dlgBtn(frame, '声明原创');
       log('  →', r);
