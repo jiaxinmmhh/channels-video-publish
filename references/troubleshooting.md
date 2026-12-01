@@ -2,6 +2,11 @@
 
 这份是**干活前必读**。每一条都是实际调试中撞出来的，跳过必重踩。
 
+> 发布保护：`cdp-publish.js` 默认只会保存草稿并核对，绝不点「发表」；只有显式
+> `--publish` 才能立即发表，只有 `--schedule --day ... --hour ...` 才能定时发表。
+> `--offline` 只做本地参数、文件和定时窗口检查，不连接 Chrome。改期脚本同样默认不点
+> 最终发表，必须额外传 `--publish`。
+
 ---
 
 ## 1. 为什么不用 playwright
@@ -94,7 +99,8 @@ Bash 工具里跑需要 `dangerouslyDisableSandbox: true`（沙箱会把 9222 �
 ## 9. 定时窗口：最远 14 天
 
 视频号定时发表只能选**未来 14 天内**的日期。超出会选不中（不会报错，只是点不动）。
-脚本已内置校验：目标日距今 >14 天直接以退出码 4 中止，**绝不误发**。
+脚本只会在显式 `--schedule` 时校验并设置定时；目标日距今 >14 天直接以退出码 4 中止，**绝不误发**。
+默认草稿模式即使带了 `--day` / `--hour` 也不会提交定时发表。
 
 批量排期策略：按「今天 +14 天」滚动窗口**分批**做，不能一次排到底。
 
@@ -125,3 +131,82 @@ POST https://channels.weixin.qq.com/micro/content/cgi-bin/mmfinderassistant-bin/
 - 即发表（不定时）可绕过日历面板；若定时必须，需先修日历面板展开
 
 修改日历相关逻辑时，先把 `references/` 里这份清单读一遍再动手。
+
+## 13. 定时发布必须「回读校验日期」+「回读校验时间」
+
+发布/改期脚本最容易出的**静默失败**：日期点选偶发不生效，但日志里后续步骤全部成功，
+结果视频按**旧日期**排出去。真实案例：一批 10 条里有 2 条日期没改成功，直到拉服务端
+`post_list` 对账才发现。
+
+**防御写法（仅在显式 `--schedule` 后，并且必须在点「发表」之前）**：
+
+```js
+const readDate = () => frame.evaluate(() => {
+  const it = Array.from(document.querySelectorAll('.form-item'))
+    .find(x => (x.querySelector('.label') || {}).textContent?.trim().startsWith('发表时间'));
+  if (!it) return null;
+  const inp = Array.from(it.querySelectorAll('input')).find(i => /^\d{4}-\d{1,2}-\d{1,2}/.test(i.value));
+  return inp ? inp.value : null;   // ⚠️ 值形如 "2026-11-01 07:00"，带时间！
+});
+const normDate = (v) => {           // ⚠️ 别用 split('-')，末段 "01 07:00" 会变 NaN
+  const m = String(v || '').match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])].join('-') : '';
+};
+// 不匹配就重开面板 → 重新翻月 → 重新点日，最多 5 次；仍不匹配直接 exit(1)，不要带病发布
+```
+
+时间同理（`input` 值 /^HH:mm/），已内置重试；日期同理处理。
+
+**批量脚本的日期起点**：分多批跑时，起始日期必须显式传参并用 `DRY=1` 预演
+（默认值会让第二批整体错位一天，造成同一天两条）。
+
+## 14. 已定时条目的「改期」比「删了重传」划算
+
+列表行悬浮 →「修改并重新发表」打开的编辑页会**保留**封面、标题、描述、合集、原创勾选、
+定时模式，只改日期时间即可，约 30s/条；重新上传约 45s/条且会产生重复条目需要清理。
+脚本默认改完只保存草稿或停在待发表状态；这是发表类动作，必须显式 `--publish` 才能点最终发表。
+
+## 15. 「发表/保存草稿/手机预览」三个按钮一起变灰 → 先读 `.error-title`
+
+不是网络问题，也不是等着就好，是**表单校验没过**。诊断顺序：
+
+```js
+const et = document.querySelector('.error-title');
+const cs = getComputedStyle(et);
+// offsetHeight > 0 且 display 不是 none 才是真报错
+console.log(et.textContent.trim(), et.offsetHeight, cs.display);
+const btn = Array.from(document.querySelectorAll('button')).filter(b => b.textContent.trim() === '发表').pop();
+console.log(btn.className, btn.disabled);  // 注意 disabled 属性可能是 false，看 className 里的 _disabled
+```
+
+2026-11-05 实测的真实原因：**短标题里带中文逗号「，」**。
+
+```
+标题包含特殊字符，符号仅支持书名号、引号、冒号、加号、问号、百分号、摄氏度，逗号可用空格代替
+```
+
+即：`，` 不合法，要换成 `：`、空格或直接去掉「，」改句式。同类字符（`、` 顿号、`；`）也不要放进短标题。
+
+⚠️ **坑点**：这个校验是**异步**的，偶尔会在 `b.click()` 之后才把按钮置灰。也就是说**部分条目会"看起来发成功了"**
+（`post_list` 里确实有这条定时稿），但短标题是违规字符，后续在后台点编辑会卡住发不出去。
+批量发完务必回读列表，并对标题做一次字符自检：
+
+```python
+BAD = set("，、；！（）【】…—")
+bad = [t for t in titles if BAD & set(t)]
+```
+
+描述超长（>1000 字）触发的是同一组按钮变灰，症状一样，也一并自检。
+
+## 16. 批量排期里的两种「静默跳过」
+
+- `❌ 找不到表单 frame`：发布页 6s 没加载完（多开标签后更容易触发）。
+- `合集选中: not-found` + `创建新合集入口: no-entry`：合集下拉没渲染出来，不是合集真没了。
+
+两者**单跑重试就过**，但批量脚本会继续下一期，导致漏排。所以：
+
+```bash
+grep -c "已排期" batch.log   # 必须等于本期数
+```
+
+对不上就按缺失期号逐条单跑补齐；跑之前先关掉浏览器里多余的标签页。

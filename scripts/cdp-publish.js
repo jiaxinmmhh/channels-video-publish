@@ -14,28 +14,29 @@
  *      → 拿 input 的 objectId，直接 DOM.setFileInputFiles({objectId, files})
  *
  * 用法：
- *   node cdp-publish.js --file a.mp4 --title "标题" --desc "描述" \
- *        --album "合集名" --duration 516.03 [--day 15 --hour 07 [--month 10]] [--minute 00]
- *   node cdp-publish.js --episodes episodes.json --ep 24 --day 15 --hour 07
- *   node cdp-publish.js ... --immediate     # 不定时，直接发表
- *   node cdp-publish.js ... --dry-run       # 只做表单探查/字段填充演练，不点发表
+ *   node cdp-publish.js --file a.mp4 --title "标题" --desc "描述"
+ *        --album "合集名" --duration 516.03                 # 默认：保存草稿
+ *   node cdp-publish.js ... --publish                        # 显式：立即发表
+ *   node cdp-publish.js ... --schedule --day 15 --hour 07    # 显式：定时发表
+ *   node cdp-publish.js ... --dry-run                        # 只填字段，不保存/不发表
+ *   node cdp-publish.js ... --offline                        # 不连接 Chrome 的离线校验
  *
- * 退出码：0 成功 / 1 失败 / 3 登录态失效 / 4 定时日期不可选（超出窗口）
+ * 退出码：0 成功 / 1 参数或执行失败 / 3 登录态失效 / 4 定时日期不可选（超出窗口）
  */
-const WebSocket = require('ws');
 const http = require('http');
 const fs = require('fs');
+const { parseArgs, resolveMode, validateSchedule, assertMayPublish } = require('./publish-guard');
 
 // ---------- 参数 ----------
 const argv = process.argv.slice(2);
-const A = {};
-for (let i = 0; i < argv.length; i++) {
-  const k = argv[i].replace(/^--/, '');
-  A[k] = (argv[i + 1] && !/^--/.test(argv[i + 1])) ? argv[++i] : true;
-}
+let A;
+try { A = parseArgs(argv); } catch (e) { console.error('参数错误:', e.message); process.exit(1); }
 let conf = null;
 if (A.episodes && A.ep) {
-  const list = JSON.parse(fs.readFileSync(A.episodes, 'utf8'));
+  let list;
+  try { list = JSON.parse(fs.readFileSync(A.episodes, 'utf8')); } catch (e) {
+    console.error('读取 episodes 失败:', e.message); process.exit(1);
+  }
   conf = list.find(e => String(e.ep) === String(A.ep));
   if (!conf) { console.error('找不到 ep' + A.ep); process.exit(1); }
 }
@@ -44,30 +45,46 @@ const TITLE = A.title || (conf && conf.title);
 const DESC = A.desc || (conf && conf.desc) || '';
 const ALBUM = A.album || (conf && conf.album) || '怎么活得更好';
 const DURATION = Number(A.duration || (conf && conf.duration) || 0);
-const IMMEDIATE = !!A.immediate;
 const DRY = !!A['dry-run'];
-const DAY = A.day != null ? Number(A.day) : null;
-const HOUR = A.hour != null ? String(A.hour).padStart(2, '0') : '07';
-const MINUTE = String(A.minute || '00').padStart(2, '0');
-const MONTH = A.month ? Number(A.month) : null;
+const OFFLINE = !!A.offline;
+let MODE;
+let scheduleInfo = null;
+try {
+  MODE = resolveMode(A);
+  if (MODE === 'schedule') scheduleInfo = validateSchedule(A);
+} catch (e) {
+  console.error('参数错误:', e.message);
+  process.exit(/14 天|目标时间已过去/.test(e.message) ? 4 : 1);
+}
+const DAY = scheduleInfo ? scheduleInfo.day : null;
+const HOUR = scheduleInfo ? String(scheduleInfo.hour).padStart(2, '0') : '07';
+const MINUTE = scheduleInfo ? String(scheduleInfo.minute).padStart(2, '0') : '00';
+const MONTH = scheduleInfo ? scheduleInfo.month : null;
 
 if (!FILE || !TITLE) { console.error('缺少 --file / --title'); process.exit(1); }
 if (!fs.existsSync(FILE)) { console.error('文件不存在: ' + FILE); process.exit(1); }
 const log = (...a) => console.log('[publish]', ...a);
 
-// 定时窗口校验：视频号最远 14 天（超出会静默回退/选不中，宁可提前中止）
-if (!IMMEDIATE && DAY != null) {
-  const now = new Date();
-  const m = MONTH || (now.getMonth() + 1);
-  const target = new Date(now.getFullYear(), m - 1, DAY);
-  const diffDays = Math.round((target - now) / 86400000);
-  if (diffDays > 14) {
-    console.error(`❌ 目标日 ${m}-${DAY} 距今 ${diffDays} 天，超出 14 天可选窗口，已中止`);
-    process.exit(4);
-  }
-  if (diffDays < 0) { console.error('❌ 目标日已过去'); process.exit(4); }
-  log(`定时目标 ${m}-${DAY} ${HOUR}:${MINUTE}（距今 ${diffDays} 天，窗口内）`);
+if (OFFLINE) {
+  console.log('[publish] 离线计划：', DRY ? 'dry-run：只填字段，不保存草稿、不发表' : MODE === 'draft' ? '上传并填字段后保存草稿' : MODE === 'publish' ? '上传并填字段后立即发表' : '上传并填字段后定时发表');
+  console.log('[publish] 文件:', FILE, '| 标题:', TITLE);
+  if (scheduleInfo) console.log(`[publish] 定时目标 ${MONTH}-${DAY} ${HOUR}:${MINUTE}（距今 ${scheduleInfo.diffDays} 天，窗口内）`);
+  if (MODE === 'draft') console.log('[publish] 默认不会发表；--day/--hour 在草稿模式不会触发提交，--immediate 会提示改用 --publish。');
+  process.exit(0);
 }
+
+if (MODE === 'draft' && (A.day !== undefined || A.hour !== undefined || A.month !== undefined || A.minute !== undefined)) {
+  log('草稿模式：忽略 --day/--hour/--month/--minute，不会设定或提交发表时间');
+}
+if (MODE === 'publish' && A.immediate) {
+  log('--immediate 已废弃；--publish 已明确为立即发表');
+}
+if (scheduleInfo) {
+  log(`定时目标 ${MONTH}-${DAY} ${HOUR}:${MINUTE}（距今 ${scheduleInfo.diffDays} 天，窗口内）`);
+}
+
+// --offline 在这里已退出；在线模式才需要 ws。
+const WebSocket = require('ws');
 
 // ---------- CDP ----------
 function getJSON(path) {
@@ -238,8 +255,8 @@ if(d&&d.querySelector('input[type=file]'))return fs[i];}return null;})()`;
   const albumTxt = await ev(`var w=D.querySelector('.post-album-display-wrap');return w?w.textContent.trim().slice(0,60):'';`).catch(() => '');
   log('字段完成 | 合集:', (albumTxt || '(未选中)').replace(/\s+/g, ' '));
 
-  // 4) 定时
-  if (!IMMEDIATE && DAY != null) {
+  // 4) 定时（只有 --schedule 才会进入；草稿模式不预填，避免产生误解）
+  if (MODE === 'schedule') {
     await ev(`var r=Array.from(D.querySelectorAll('input[type=radio]')).find(x=>x.value==='1');if(r&&!r.checked)r.click();return !!r;`);
     await sleep(1500);
     let hasTime = false;
@@ -286,7 +303,7 @@ if(d&&d.querySelector('input[type=file]'))return fs[i];}return null;})()`;
     log('✅ 定时已设为', dateNow, timeNow);
   } else {
     await ev(`var r=Array.from(D.querySelectorAll('input[type=radio]')).find(x=>x.value==='0');if(r&&!r.checked)r.click();return !!r;`);
-    log('即时发表模式（不定时）');
+    log(MODE === 'publish' ? '立即发表模式（不定时）' : '草稿模式（不定时）');
   }
 
   // 5) 声明原创
@@ -299,27 +316,41 @@ if(d&&d.querySelector('input[type=file]'))return fs[i];}return null;})()`;
   }
   await sleep(1000);
 
-  // 6) 保存草稿保底
-  await domClick(`(D)=>Array.from(D.querySelectorAll('button')).find(x=>x.textContent.trim()==='保存草稿')||null`);
-  await sleep(3000);
+  // 6) dry-run 只填字段；默认与发表模式都会先保存草稿并核对。
+  if (DRY) { log('🧪 dry-run 模式：已填完字段，不保存草稿、不点发表'); ws.close(); process.exit(0); }
+  const SAVE_DRAFT = `(D)=>Array.from(D.querySelectorAll('button')).find(x=>x.textContent.trim()==='保存草稿')||null`;
+  const saved = await clickSmart(SAVE_DRAFT);
+  if (!String(saved).includes('clicked')) { log('❌ 未找到或无法点击「保存草稿」:', saved); ws.close(); process.exit(1); }
+  let draftConfirmed = false;
+  for (let i = 0; i < 12; i++) {
+    await sleep(800);
+    const proof = await ev(`var nodes=Array.from(D.querySelectorAll('[role=alert],[class*=toast],[class*=message],[class*=notice]'));
+      var text=nodes.map(x=>x.textContent||'').join(' ')+' '+(D.body?D.body.innerText:'');
+      return /草稿.{0,8}(保存|成功)|保存草稿.{0,8}成功|保存成功|已保存/.test(text);`).catch(() => false);
+    if (proof || (mainUrl && !mainUrl.includes('/post/create'))) { draftConfirmed = true; break; }
+  }
+  if (!draftConfirmed) { log('❌ 未核对到「保存草稿」成功提示，已停止且未点发表'); ws.close(); process.exit(1); }
+  log('✅ 已保存草稿并核对成功');
+  if (MODE === 'draft') { log('默认草稿模式完成：未点发表'); ws.close(); process.exit(0); }
 
-  if (DRY) { log('🧪 dry-run 模式：已填完并保存草稿，不点发表'); ws.close(); process.exit(0); }
-
-  // 7) 发表 + 弹窗驱动
+  // 7) 发表 + 弹窗驱动。所有最终发表按钮都必须经过 publish-guard。
   const PUB = `(D)=>Array.from(D.querySelectorAll('button')).filter(x=>x.textContent.trim()==='发表'&&x.getBoundingClientRect().width>0).pop()||null`;
-  const r0 = await clickSmart(PUB);
+  const clickPublish = async () => { assertMayPublish(MODE); return clickSmart(PUB); };
+  const clickPublishDom = async () => { assertMayPublish(MODE); return domClick(PUB); };
+  const clickFinalDialog = async (kw) => { assertMayPublish(MODE); return clickAbs(DLG_BTN(kw)); };
+  const r0 = await clickPublish();
   log('点发表:', r0);
   let needQR = false, origHandled = false, extra = 0;
   for (let i = 0; i < 40; i++) {
     await sleep(1500);
     const d = await visDlg();
     if (!d) {
-      if (origHandled && extra < 2) { extra++; await domClick(PUB); await sleep(2000); }
+      if (origHandled && extra < 2) { extra++; await clickPublishDom(); await sleep(2000); }
       continue;
     }
     if (d.includes('将此次编辑保留')) await clickAbs(DLG_BTN('不保存'));
     else if (d.includes('原创')) { await clickAbs(DLG_CB); await sleep(800); await clickAbs(DLG_BTN('声明原创')); origHandled = true; }
-    else if (d.includes('广告分成')) { await clickAbs(DLG_BTN('直接发表')); await sleep(800); await clickAbs(DLG_BTN('声明原创')); }
+    else if (d.includes('广告分成')) { await clickFinalDialog('直接发表'); await sleep(800); await clickAbs(DLG_BTN('声明原创')); }
     else if (d.includes('我知道了')) await clickAbs(DLG_BTN('我知道了'));
     else if (d.includes('管理员') || d.includes('实名') || d.includes('扫码')) { needQR = true; break; }
   }
